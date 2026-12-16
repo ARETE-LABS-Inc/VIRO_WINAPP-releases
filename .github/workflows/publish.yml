@@ -1,0 +1,299 @@
+name: Sign and publish
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        type: choice
+        options: [test, staging, production]
+        required: true
+      version:
+        description: Package version without v
+        type: string
+        required: true
+      commit:
+        description: Full VIRO_WINAPP commit SHA
+        type: string
+        required: true
+
+permissions: {}
+concurrency:
+  group: publish-${{ inputs.channel }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: pwsh
+env:
+  CHANNEL: ${{ inputs.channel }}
+  VERSION: ${{ inputs.version }}
+  COMMIT: ${{ inputs.commit }}
+
+jobs:
+  sign:
+    runs-on: windows-2022
+    timeout-minutes: 75
+    environment: release
+    permissions:
+      id-token: write
+    steps:
+      - name: Check inputs and pre-login environment
+        id: source
+        env: &before-login
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+        run: |
+          if ($env:ACTIONS_ID_TOKEN_REQUEST_URL -or $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+            throw 'OIDC request variables are present before login'
+          }
+          Write-Host 'OIDC request variables are empty in the input check'
+          if ($env:GITHUB_REF -cne 'refs/heads/main') { throw 'main only' }
+          if ($env:COMMIT -cnotmatch '^[0-9a-f]{40}\z') { throw 'Invalid commit' }
+          if ($env:CHANNEL -ceq 'test') {
+            if ($env:VERSION -cnotmatch '^\d+\.\d+\.\d+-dev\z') { throw 'Expected a dev version' }
+          } elseif ($env:CHANNEL -cnotin 'production','staging' -or
+              $env:VERSION -cnotmatch '^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-rc\.[1-9][0-9]*)?\z' -or
+              ($env:CHANNEL -ceq 'staging') -ne $env:VERSION.Contains('-rc.')) { throw 'Invalid channel or version' }
+          if ($env:CHANNEL -ceq 'test') {
+            "ref=$env:COMMIT" >> $env:GITHUB_OUTPUT
+          } else {
+            "ref=refs/tags/v$env:VERSION" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Check test commit ancestry
+        if: inputs.channel == 'test'
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          GH_TOKEN: ${{ secrets.VIRO_WINAPP_READ_TOKEN }}
+        run: |
+          $status = gh api "repos/ARETE-LABS-Inc/VIRO_WINAPP/compare/$env:COMMIT...main" --jq '.status'
+          if ($LASTEXITCODE -ne 0 -or $status -cnotin 'ahead','identical') { throw 'Expected an ancestor of main' }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        env: *before-login
+        with:
+          repository: ARETE-LABS-Inc/VIRO_WINAPP
+          ref: ${{ steps.source.outputs.ref }}
+          token: ${{ secrets.VIRO_WINAPP_READ_TOKEN }}
+          persist-credentials: false
+          path: app
+
+      - name: Check resolved commit and package version
+        working-directory: app
+        env: *before-login
+        run: |
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $head -cne $env:COMMIT) { throw 'Commit mismatch' }
+          $package = Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json
+          if ($package.version -cne $env:VERSION) { throw 'Version mismatch' }
+          Write-Host "Verified $head $env:CHANNEL $env:VERSION"
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        env: *before-login
+        with:
+          node-version-file: app/.node-version
+          package-manager-cache: false
+      - name: Install dependencies
+        working-directory: app
+        env: *before-login
+        run: npm ci --loglevel=error
+      - name: Install Electron
+        working-directory: app
+        env: *before-login
+        run: npm exec -- install-electron
+      - name: Fetch FFmpeg
+        working-directory: app
+        env: *before-login
+        run: ./vendor/ffmpeg/fetch.ps1
+      - name: Prepare Rust
+        working-directory: app
+        env: *before-login
+        run: rustup show
+      - name: Build recorder
+        working-directory: app
+        env: *before-login
+        run: node src/recorder/build-release.mjs
+      - name: Preinstall TrustedSigning
+        env: *before-login
+        run: |
+          Install-Module TrustedSigning -RequiredVersion 0.5.8 -Scope CurrentUser -Repository PSGallery -Force
+          Get-Module -ListAvailable TrustedSigning | Select-Object Name, Version
+
+      - name: Prepare analytics
+        env:
+          ACTIONS_ID_TOKEN_REQUEST_URL: ''
+          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
+          ANALYTICS: ${{ secrets[inputs.channel == 'production' && 'ANALYTICS_PRODUCTION_JSON' || 'ANALYTICS_STAGING_JSON'] }}
+        run: |
+          if (!$env:ANALYTICS) { throw 'Missing analytics configuration' }
+          [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'analytics.json'), $env:ANALYTICS)
+
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Package and sign
+        working-directory: app
+        env: *before-login
+        run: |
+          $channel = $env:CHANNEL
+          if ($channel -ceq 'test') { $channel = 'staging' }
+          $file = Join-Path $env:RUNNER_TEMP 'analytics.json'
+          npm run package -- $env:VERSION --channel $channel --sign-azure-cli --analytics $file
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Module -ListAvailable TrustedSigning | Select-Object Name, Version
+          Get-Command Invoke-TrustedSigning | Select-Object Name, Version
+      - name: Clear Azure session and analytics
+        if: always()
+        env: *before-login
+        run: |
+          $file = Join-Path $env:RUNNER_TEMP 'analytics.json'
+          $cache = Join-Path $HOME '.azure'
+          try { az logout --output none }
+          finally {
+            try {
+              if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
+            } finally {
+              if (Test-Path -LiteralPath $cache) { Remove-Item -LiteralPath $cache -Recurse -Force }
+            }
+          }
+      - name: Check signed installer
+        working-directory: app
+        env: *before-login
+        run: |
+          node tests/packaging/version-resources.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $installer = "outputs/package/VIRO-$env:VERSION-x64-setup.exe"
+          node src/desktop/packaging/check-installer.mjs $installer $env:VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash -LiteralPath $installer -Algorithm SHA256 | Format-List
+          $channel = $env:CHANNEL
+          if ($channel -ceq 'test') { $channel = 'staging' }
+          node --input-type=module -e "import { load } from 'js-yaml'; import { readFileSync } from 'node:fs'; import { appUpdateChannels } from './config.mjs'; const update = load(readFileSync('outputs/package/win-unpacked/resources/app-update.yml','utf8')); if (update.provider !== 'generic' || update.url !== appUpdateChannels[process.argv[1]]) process.exit(1)" $channel
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        env: *before-login
+        with:
+          name: signed
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            app/outputs/package/VIRO-${{ inputs.version }}-x64-setup.exe
+            app/outputs/package/VIRO-${{ inputs.version }}-x64-setup.exe.blockmap
+            app/outputs/package/latest.yml
+
+  publish:
+    needs: sign
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed
+          path: in
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          if ($env:CHANNEL -ceq 'test') {
+            if ($env:VERSION -cnotmatch '^\d+\.\d+\.\d+-dev\z') { throw 'Expected a dev version' }
+          } elseif ($env:CHANNEL -cnotin 'production','staging' -or
+              $env:VERSION -cnotmatch '^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-rc\.[1-9][0-9]*)?\z' -or
+              ($env:CHANNEL -ceq 'staging') -ne $env:VERSION.Contains('-rc.')) { throw 'Invalid channel or version' }
+          # External contract with VIRO_WINAPP config.mjs. Change both together.
+          $tag = @{ production = 'updates-production'; staging = 'updates-staging'; test = 'workflow-test' }[$env:CHANNEL]
+          $publishers = @('CN=주식회사 아레테랩스 (ARETELABS Inc.), O=주식회사 아레테랩스 (ARETELABS Inc.), L=수원시, S=Gyeonggi, C=KR')
+          $installer = "VIRO-$env:VERSION-x64-setup.exe"
+          $names = @($installer, "$installer.blockmap", 'latest.yml')
+          foreach ($name in $names) {
+            $item = Get-Item -LiteralPath "in/$name" -Force
+            if ($item.PSIsContainer -or $item.Length -le 0 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Invalid file $name"
+            }
+          }
+          $file = Get-Item -LiteralPath "in/$installer"
+          $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
+          if ($signature.Status -ne 'Valid' -or $publishers -cnotcontains $signature.SignerCertificate.Subject -or
+              $file.VersionInfo.ProductVersion -cne $env:VERSION) { throw 'Invalid signature or version' }
+          $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA512).Hash
+          $digest = [Convert]::ToBase64String([Convert]::FromHexString($hash))
+          $lines = @(Get-Content -LiteralPath 'in/latest.yml' -Encoding utf8)
+          $expected = @("version: $env:VERSION", 'files:', "  - url: $installer", "    sha512: $digest",
+            "    size: $($file.Length)", "path: $installer", "sha512: $digest")
+          if ($lines.Count -ne 8 -or $lines[7] -cnotmatch "^releaseDate: '[0-9T:.Z-]+'$") { throw 'Invalid manifest' }
+          for ($i = 0; $i -lt $expected.Count; $i++) {
+            if ($lines[$i] -cne $expected[$i]) { throw 'Invalid manifest field' }
+          }
+
+          # Address drafts and assets by ID. Do not resolve a public download URL for test.
+          $api = "repos/$env:GITHUB_REPOSITORY/releases"
+          $draft = $env:CHANNEL -ceq 'test'
+          function Get-ReleaseRows($endpoint) {
+            $pages = gh api $endpoint --paginate --slurp
+            if ($LASTEXITCODE -ne 0) { throw 'Release lookup failed' }
+            foreach ($page in ($pages | ConvertFrom-Json -NoEnumerate)) {
+              foreach ($row in $page) { $row }
+            }
+          }
+          function Save-Asset($asset, $path) {
+            Invoke-WebRequest -Uri "$env:GITHUB_API_URL/$api/assets/$($asset.id)" -OutFile $path -Headers @{
+              Accept = 'application/octet-stream'
+              Authorization = "Bearer $env:GH_TOKEN"
+            }
+            $length = (Get-Item -LiteralPath $path).Length
+            if ($length -le 0 -or $length -ne $asset.size) { throw 'Download size mismatch' }
+          }
+          function Publish-Asset($name, $path, [switch]$Replace) {
+            $size = (Get-Item -LiteralPath $path).Length
+            $sha = (Get-FileHash -LiteralPath $path -Algorithm SHA512).Hash
+            $old = @($assets | Where-Object { $_.name -ceq $name })
+            if ($old.Count) {
+              if (!$Replace -or $old.Count -ne 1) { throw "Asset conflict $name" }
+              gh api --method DELETE "$api/assets/$($old[0].id)" --silent
+              if ($LASTEXITCODE -ne 0) { throw "Cannot replace $name" }
+            }
+            $url = "https://uploads.github.com/$api/$id/assets?name=$name"
+            $asset = Invoke-RestMethod -Method Post -Uri $url -ContentType 'application/octet-stream' -InFile $path -Headers @{
+              Authorization = "Bearer $env:GH_TOKEN"
+            }
+            if ($asset.name -cne $name -or $asset.size -ne $size) { throw "Upload mismatch $name" }
+            $check = Join-Path $env:RUNNER_TEMP "check-$name"
+            Save-Asset $asset $check
+            if ((Get-FileHash -LiteralPath $check -Algorithm SHA512).Hash -cne $sha) { throw "Digest mismatch $name" }
+            Write-Host "$tag $name $size bytes SHA-512 $sha"
+          }
+
+          $recovery = 'No feed assets replaced. Check the release and backup before retrying.'
+          try {
+            $matchesByTag = @(Get-ReleaseRows $api | Where-Object { $_.tag_name -ceq $tag })
+            if ($draft -and !$matchesByTag.Count) {
+              $result = gh api $api -X POST -f "tag_name=$tag" -F draft=true
+              if ($LASTEXITCODE -ne 0) { throw 'Draft creation failed' }
+              $matchesByTag = @($result | ConvertFrom-Json)
+            }
+            if ($matchesByTag.Count -ne 1 -or $matchesByTag[0].draft -ne $draft -or
+                $matchesByTag[0].tag_name -cne $tag) { throw 'Unexpected release or visibility' }
+            $id = $matchesByTag[0].id
+            $assets = @(Get-ReleaseRows "$api/$id/assets")
+            $latest = @($assets | Where-Object { $_.name -ceq 'latest.yml' })
+            if ($latest.Count -eq 1) {
+              $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [Globalization.CultureInfo]::InvariantCulture)
+              $backup = "latest-previous-$stamp.yml"
+              $path = Join-Path $env:RUNNER_TEMP $backup
+              Save-Asset $latest[0] $path
+              Publish-Asset $backup $path
+              $recovery = "Restore previous installer and blockmap if replaced, then restore $backup as latest.yml on $tag and verify hashes."
+            } elseif ($draft -and !$latest.Count) {
+              Write-Host 'Skipping backup because draft workflow-test has no latest.yml'
+              $recovery = 'Inspect partial assets on draft workflow-test and retry without publishing the draft.'
+            } else { throw 'Expected exactly one previous latest.yml' }
+
+            # Same order as the manifest contract. Replace latest.yml only after both downloads match.
+            foreach ($name in $names) { Publish-Asset $name "in/$name" -Replace }
+          } catch {
+            Write-Host "::error::$recovery"
+            throw
+          }
