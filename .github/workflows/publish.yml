@@ -48,7 +48,7 @@ jobs:
           if ($env:GITHUB_REF -cne 'refs/heads/main') { throw 'main only' }
           if ($env:COMMIT -cnotmatch '^[0-9a-f]{40}\z') { throw 'Invalid commit' }
           if ($env:CHANNEL -ceq 'test') {
-            if ($env:VERSION -cnotmatch '^\d+\.\d+\.\d+-dev\z') { throw 'Expected a dev version' }
+            if ($env:VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+-dev\z') { throw 'Expected a dev version' }
           } elseif ($env:CHANNEL -cnotin 'production','staging' -or
               $env:VERSION -cnotmatch '^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-rc\.[1-9][0-9]*)?\z' -or
               ($env:CHANNEL -ceq 'staging') -ne $env:VERSION.Contains('-rc.')) { throw 'Invalid channel or version' }
@@ -132,6 +132,11 @@ jobs:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           allow-no-subscriptions: true
+      - name: Prefetch signing token
+        env: *before-login
+        run: |
+          az account get-access-token --resource https://codesigning.azure.net --output none
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package and sign
         working-directory: app
         env: *before-login
@@ -199,7 +204,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $ProgressPreference = 'SilentlyContinue'
           if ($env:CHANNEL -ceq 'test') {
-            if ($env:VERSION -cnotmatch '^\d+\.\d+\.\d+-dev\z') { throw 'Expected a dev version' }
+            if ($env:VERSION -cnotmatch '^[0-9]+\.[0-9]+\.[0-9]+-dev\z') { throw 'Expected a dev version' }
           } elseif ($env:CHANNEL -cnotin 'production','staging' -or
               $env:VERSION -cnotmatch '^(?:0|[1-9][0-9]*)(?:\.(?:0|[1-9][0-9]*)){2}(?:-rc\.[1-9][0-9]*)?\z' -or
               ($env:CHANNEL -ceq 'staging') -ne $env:VERSION.Contains('-rc.')) { throw 'Invalid channel or version' }
@@ -229,6 +234,10 @@ jobs:
           }
 
           # Address drafts and assets by ID. Do not resolve a public download URL for test.
+          $folder = 'publish-' + [guid]::NewGuid().ToString('N')
+          $scratch = Join-Path $env:RUNNER_TEMP $folder
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          "PUBLISH_SCRATCH=$folder" >> $env:GITHUB_ENV
           $api = "repos/$env:GITHUB_REPOSITORY/releases"
           $draft = $env:CHANNEL -ceq 'test'
           function Get-ReleaseRows($endpoint) {
@@ -260,7 +269,7 @@ jobs:
               Authorization = "Bearer $env:GH_TOKEN"
             }
             if ($asset.name -cne $name -or $asset.size -ne $size) { throw "Upload mismatch $name" }
-            $check = Join-Path $env:RUNNER_TEMP "check-$name"
+            $check = Join-Path $scratch "check-$name"
             Save-Asset $asset $check
             if ((Get-FileHash -LiteralPath $check -Algorithm SHA512).Hash -cne $sha) { throw "Digest mismatch $name" }
             Write-Host "$tag $name $size bytes SHA-512 $sha"
@@ -282,7 +291,7 @@ jobs:
             if ($latest.Count -eq 1) {
               $stamp = [DateTime]::UtcNow.ToString('yyyyMMddTHHmmssZ', [Globalization.CultureInfo]::InvariantCulture)
               $backup = "latest-previous-$stamp.yml"
-              $path = Join-Path $env:RUNNER_TEMP $backup
+              $path = Join-Path $scratch $backup
               Save-Asset $latest[0] $path
               Publish-Asset $backup $path
               $recovery = "Restore previous installer and blockmap if replaced, then restore $backup as latest.yml on $tag and verify hashes."
@@ -297,3 +306,10 @@ jobs:
             Write-Host "::error::$recovery"
             throw
           }
+      - name: Remove publish downloads
+        if: always()
+        run: |
+          if (!$env:PUBLISH_SCRATCH) { return }
+          if ($env:PUBLISH_SCRATCH -cnotmatch '^publish-[0-9a-f]{32}\z') { throw 'Invalid scratch directory' }
+          $scratch = Join-Path $env:RUNNER_TEMP $env:PUBLISH_SCRATCH
+          Remove-Item -LiteralPath $scratch -Recurse -Force
