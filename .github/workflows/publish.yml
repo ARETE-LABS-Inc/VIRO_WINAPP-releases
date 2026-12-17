@@ -179,8 +179,15 @@ jobs:
           node tests/packaging/version-resources.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = "outputs/package/VIRO-$env:VERSION-x64-setup.exe"
+          # check-installer runs Windows PowerShell 5.1. With the inherited PowerShell 7 PSModulePath,
+          # 5.1 may fail to load Get-AuthenticodeSignature (suspected cause of run 50039746597). Log that, then check with the 5.1 default.
+          powershell.exe -NoProfile -NonInteractive -Command "(Get-AuthenticodeSignature -LiteralPath '$installer').Status" 2>&1 | Out-String | Write-Host
+          $pwshModulePath = $env:PSModulePath
+          Remove-Item Env:PSModulePath
           node src/desktop/packaging/check-installer.mjs $installer $env:VERSION
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $code = $LASTEXITCODE
+          $env:PSModulePath = $pwshModulePath
+          if ($code -ne 0) { exit $code }
           Get-FileHash -LiteralPath $installer -Algorithm SHA256 | Format-List
           $channel = $env:CHANNEL
           if ($channel -ceq 'test') { $channel = 'staging' }
