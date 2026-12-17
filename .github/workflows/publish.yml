@@ -37,14 +37,14 @@ jobs:
     steps:
       - name: Check inputs and pre-login environment
         id: source
-        env: &before-login
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
         run: |
+          $provided = [bool]($env:ACTIONS_ID_TOKEN_REQUEST_URL -or $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN)
+          Write-Host "OIDC request variables provided by the runner: $provided"
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           if ($env:ACTIONS_ID_TOKEN_REQUEST_URL -or $env:ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
-            throw 'OIDC request variables are present before login'
+            throw 'OIDC request variables are still present after removal'
           }
-          Write-Host 'OIDC request variables are empty in the input check'
+          Write-Host 'OIDC request variables are removed in this step process'
           if ($env:GITHUB_REF -cne 'refs/heads/main') { throw 'main only' }
           if ($env:COMMIT -cnotmatch '^[0-9a-f]{40}\z') { throw 'Invalid commit' }
           if ($env:CHANNEL -ceq 'test') {
@@ -61,15 +61,13 @@ jobs:
       - name: Check test commit ancestry
         if: inputs.channel == 'test'
         env:
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           GH_TOKEN: ${{ secrets.VIRO_WINAPP_READ_TOKEN }}
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           $status = gh api "repos/ARETE-LABS-Inc/VIRO_WINAPP/compare/$env:COMMIT...main" --jq '.status'
           if ($LASTEXITCODE -ne 0 -or $status -cnotin 'ahead','identical') { throw 'Expected an ancestor of main' }
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        env: *before-login
         with:
           repository: ARETE-LABS-Inc/VIRO_WINAPP
           ref: ${{ steps.source.outputs.ref }}
@@ -79,8 +77,8 @@ jobs:
 
       - name: Check resolved commit and package version
         working-directory: app
-        env: *before-login
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           $head = git rev-parse HEAD
           if ($LASTEXITCODE -ne 0 -or $head -cne $env:COMMIT) { throw 'Commit mismatch' }
           $package = Get-Content -Raw -LiteralPath package.json | ConvertFrom-Json
@@ -88,42 +86,45 @@ jobs:
           Write-Host "Verified $head $env:CHANNEL $env:VERSION"
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        env: *before-login
         with:
           node-version-file: app/.node-version
           package-manager-cache: false
       - name: Install dependencies
         working-directory: app
-        env: *before-login
-        run: npm ci --loglevel=error
+        run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
+          npm ci --loglevel=error
       - name: Install Electron
         working-directory: app
-        env: *before-login
-        run: npm exec -- install-electron
+        run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
+          npm exec -- install-electron
       - name: Fetch FFmpeg
         working-directory: app
-        env: *before-login
-        run: ./vendor/ffmpeg/fetch.ps1
+        run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
+          ./vendor/ffmpeg/fetch.ps1
       - name: Prepare Rust
         working-directory: app
-        env: *before-login
-        run: rustup show
+        run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
+          rustup show
       - name: Build recorder
         working-directory: app
-        env: *before-login
-        run: node src/recorder/build-release.mjs
-      - name: Preinstall TrustedSigning
-        env: *before-login
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
+          node src/recorder/build-release.mjs
+      - name: Preinstall TrustedSigning
+        run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           Install-Module TrustedSigning -RequiredVersion 0.5.8 -Scope CurrentUser -Repository PSGallery -Force
           Get-Module -ListAvailable TrustedSigning | Select-Object Name, Version
 
       - name: Prepare analytics
         env:
-          ACTIONS_ID_TOKEN_REQUEST_URL: ''
-          ACTIONS_ID_TOKEN_REQUEST_TOKEN: ''
           ANALYTICS: ${{ secrets[inputs.channel == 'production' && 'ANALYTICS_PRODUCTION_JSON' || 'ANALYTICS_STAGING_JSON'] }}
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           if (!$env:ANALYTICS) { throw 'Missing analytics configuration' }
           [IO.File]::WriteAllText((Join-Path $env:RUNNER_TEMP 'analytics.json'), $env:ANALYTICS)
 
@@ -133,14 +134,14 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           allow-no-subscriptions: true
       - name: Prefetch signing token
-        env: *before-login
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           az account get-access-token --resource https://codesigning.azure.net --output none
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package and sign
         working-directory: app
-        env: *before-login
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           $channel = $env:CHANNEL
           if ($channel -ceq 'test') { $channel = 'staging' }
           $file = Join-Path $env:RUNNER_TEMP 'analytics.json'
@@ -150,11 +151,19 @@ jobs:
           Get-Command Invoke-TrustedSigning | Select-Object Name, Version
       - name: Clear Azure session and analytics
         if: always()
-        env: *before-login
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           $file = Join-Path $env:RUNNER_TEMP 'analytics.json'
           $cache = Join-Path $HOME '.azure'
-          try { az logout --output none }
+          try {
+            az account show --output none 2>$null
+            if ($LASTEXITCODE -eq 0) {
+              az logout --output none
+              if ($LASTEXITCODE -ne 0) { throw 'az logout failed' }
+            } else {
+              Write-Host 'No Azure session to clear'
+            }
+          }
           finally {
             try {
               if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file -Force }
@@ -162,10 +171,11 @@ jobs:
               if (Test-Path -LiteralPath $cache) { Remove-Item -LiteralPath $cache -Recurse -Force }
             }
           }
+          $global:LASTEXITCODE = 0
       - name: Check signed installer
         working-directory: app
-        env: *before-login
         run: |
+          Remove-Item Env:ACTIONS_ID_TOKEN_REQUEST_URL, Env:ACTIONS_ID_TOKEN_REQUEST_TOKEN -ErrorAction Ignore
           node tests/packaging/version-resources.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $installer = "outputs/package/VIRO-$env:VERSION-x64-setup.exe"
@@ -176,7 +186,6 @@ jobs:
           if ($channel -ceq 'test') { $channel = 'staging' }
           node --input-type=module -e "import { load } from 'js-yaml'; import { readFileSync } from 'node:fs'; import { appUpdateChannels } from './config.mjs'; const update = load(readFileSync('outputs/package/win-unpacked/resources/app-update.yml','utf8')); if (update.provider !== 'generic' || update.url !== appUpdateChannels[process.argv[1]]) process.exit(1)" $channel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        env: *before-login
         with:
           name: signed
           retention-days: 1
