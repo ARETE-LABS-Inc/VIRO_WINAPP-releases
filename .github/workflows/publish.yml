@@ -1,4 +1,5 @@
 name: Sign and publish
+run-name: Sign and publish ${{ inputs.channel }} ${{ inputs.version }} ${{ inputs.commit }}
 on:
   workflow_dispatch:
     inputs:
